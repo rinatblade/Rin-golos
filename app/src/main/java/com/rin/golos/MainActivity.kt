@@ -13,6 +13,7 @@ import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
+import android.media.AudioTimestamp
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.os.Bundle
@@ -105,7 +106,8 @@ class MainActivity : Activity() {
     @Volatile private var playId = 0
     private var busy = false
     private var atDiction = 60
-    private var syncMs = 130
+    private var syncMs = 0
+    @Volatile private var autoLag = -1
     private var volVoice = 100
     private var volBack = 65
     private var songTimeTv: TextView? = null
@@ -113,6 +115,38 @@ class MainActivity : Activity() {
     private var singBtn: TextView? = null
     private var songInfoTv: TextView? = null
     private var voiceInfoTv: TextView? = null
+    private var lagInfoTv: TextView? = null
+
+    // плеер
+    private var plData: ShortArray? = null
+    private var plStereo = true
+    private var plSource = 0
+    private var plStart = 0
+    private var plPos = 0
+    @Volatile private var plPlaying = false
+    @Volatile private var plWriterDone = false
+    @Volatile private var plDoneAt = 0L
+    private var plDragging = false
+    private var plSeek: SeekBar? = null
+    private var plTimeTv: TextView? = null
+    private var plBtn: TextView? = null
+
+    private val plTick = object : Runnable {
+        override fun run() {
+            if (!plPlaying) return
+            val total = plFrames()
+            val cur = plCur()
+            if (!plDragging) {
+                plSeek?.progress = cur
+                plTimeTv?.text = "${fmt(cur)} / ${fmt(total)}"
+            }
+            if (cur >= total - 1 || (plWriterDone && System.currentTimeMillis() - plDoneAt > 1500)) {
+                plFinish()
+                return
+            }
+            ui.postDelayed(this, 200)
+        }
+    }
 
     private val tickSong = object : Runnable {
         override fun run() {
@@ -296,6 +330,10 @@ class MainActivity : Activity() {
         singBtn = null
         songInfoTv = null
         voiceInfoTv = null
+        lagInfoTv = null
+        plSeek = null
+        plTimeTv = null
+        plBtn = null
         content?.removeAllViews()
         val sv = ScrollView(this).apply {
             isFillViewport = true
@@ -485,6 +523,11 @@ class MainActivity : Activity() {
 
     private fun stopPlay() {
         playId++
+        if (plPlaying) {
+            plPos = plCur()
+            plPlaying = false
+            plUpdateUi()
+        }
         try {
             track?.stop()
         } catch (e: Exception) {
@@ -682,6 +725,12 @@ class MainActivity : Activity() {
         return if (v == null) "Голос ещё не записан" else "Голос записан: ${fmt(v.size)}"
     }
 
+    private fun lagInfoText(): String = when {
+        voiceSong == null -> "Тайминг подбирается автоматически во время пения"
+        autoLag >= 0 -> "Тайминг подобран автоматически: ${autoLag * 1000L / sr} мс"
+        else -> "Телефон не сообщил задержку, взято стандартное значение 130 мс"
+    }
+
     private fun seekRange(label: String, lo: Int, hi: Int, init: Int, unit: String, onCh: (Int) -> Unit): LinearLayout {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val t = tv("$label: $init$unit", 14f)
@@ -715,10 +764,7 @@ class MainActivity : Activity() {
         songInfoTv = tv(backInfoText(), 14f, false, cDim)
         c1.addView(songInfoTv, lpm(m = 4))
         val r1 = LinearLayout(this)
-        r1.addView(btn("▶ Слушать минусовку", false) {
-            val b = back
-            if (b == null) status("Сначала выберите минусовку") else playStream(b, true)
-        }, lpm(0, m = 4, weight = 1f))
+        r1.addView(btn("▶ Слушать минусовку", false) { plLoad(1, true, 0) }, lpm(0, m = 4, weight = 1f))
         r1.addView(btn("⏹ Стоп", false) { stopAll() }, lpm(0, m = 4, weight = 1f))
         c1.addView(r1)
         col.addView(c1, lpm())
@@ -741,10 +787,7 @@ class MainActivity : Activity() {
         c2.addView(singBtn, lpm(m = 6))
         voiceInfoTv = tv(voiceInfoText(), 14f, false, cDim)
         c2.addView(voiceInfoTv, lpm(m = 4))
-        c2.addView(btn("▶ Послушать только свой голос", false) {
-            val v = voiceSong
-            if (v == null) status("Сначала спойте под минусовку") else playStream(v, false)
-        }, lpm(m = 4))
+        c2.addView(btn("▶ Послушать только свой голос", false) { plLoad(3, true, 0) }, lpm(m = 4))
         col.addView(c2, lpm())
 
         val c3 = card()
@@ -759,20 +802,16 @@ class MainActivity : Activity() {
         c3.addView(seek("Хор / двойник голоса", atChorus) { atChorus = it }, lpm(m = 4))
         c3.addView(seek("Громкость голоса", volVoice) { volVoice = it }, lpm(m = 4))
         c3.addView(seek("Громкость минусовки", volBack) { volBack = it }, lpm(m = 4))
-        c3.addView(seekRange("Тайминг голоса", -200, 600, syncMs, " мс") { syncMs = it }, lpm(m = 4))
+        lagInfoTv = tv(lagInfoText(), 14f, true, th.accent)
+        c3.addView(lagInfoTv, lpm(m = 4))
+        c3.addView(seekRange("Ручная подстройка (если нужно)", -200, 200, syncMs, " мс") { syncMs = it }, lpm(m = 4))
         c3.addView(
-            tv("Если голос в песне опережает музыку или отстаёт — сдвиньте тайминг и соберите песню заново: это быстро, голос повторно не обрабатывается.", 13f, false, cDim),
+            tv("Тайминг подбирается сам. Если на слух голос всё же опережает музыку или отстаёт, сдвиньте подстройку и соберите песню заново: это быстро.", 13f, false, cDim),
             lpm(m = 4)
         )
         c3.addView(btn("✨ Собрать песню", true, 17f) { buildSong() }, lpm(m = 6))
-        val r3 = LinearLayout(this)
-        r3.addView(btn("▶ Слушать песню", false) {
-            val m = songMix
-            if (m == null) status("Сначала нажмите «Собрать песню»") else playStream(m, true)
-        }, lpm(0, m = 4, weight = 1f))
-        r3.addView(btn("⏹ Стоп", false) { stopAll() }, lpm(0, m = 4, weight = 1f))
-        c3.addView(r3)
         col.addView(c3, lpm())
+        col.addView(playerCard(), lpm())
 
         val c4 = card()
         c4.addView(tv("4. Готовая песня в MP3", 20f, true))
@@ -795,6 +834,7 @@ class MainActivity : Activity() {
         songTimeTv?.text = "${fmt(songPosFrames)} / ${fmt(backFrames)}"
         voiceInfoTv?.text = voiceInfoText()
         songInfoTv?.text = backInfoText()
+        lagInfoTv?.text = lagInfoText()
     }
 
     private fun stopAll() {
@@ -821,10 +861,58 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    /** Воспроизведение потоком — подходит для длинных песен. */
-    private fun playStream(d: ShortArray, stereo: Boolean) {
-        if (d.isEmpty()) {
-            status("Нет звука для воспроизведения")
+    // ---------- плеер с перемоткой ----------
+
+    private fun plFrames(): Int {
+        val d = plData ?: return 0
+        return if (plStereo) d.size / 2 else d.size
+    }
+
+    private fun plCur(): Int {
+        if (!plPlaying) return plPos
+        val h = try { track?.playbackHeadPosition ?: 0 } catch (e: Exception) { 0 }
+        return minOf(plFrames(), plStart + maxOf(0, h))
+    }
+
+    private fun plUpdateUi() {
+        val total = plFrames()
+        plSeek?.max = maxOf(1, total)
+        if (!plDragging) plSeek?.progress = plCur()
+        plTimeTv?.text = "${fmt(plCur())} / ${fmt(total)}"
+        plBtn?.text = if (plPlaying) "⏸ Пауза" else "▶ Играть"
+    }
+
+    private fun plReset() {
+        stopPlay()
+        plData = null
+        plSource = 0
+        plPos = 0
+        plUpdateUi()
+    }
+
+    private fun plFinish() {
+        plPlaying = false
+        plPos = 0
+        stopPlay()
+        plUpdateUi()
+        status("Воспроизведение закончено")
+    }
+
+    /** src: 1 — минусовка, 2 — готовая песня, 3 — только голос. */
+    private fun plLoad(src: Int, autoplay: Boolean, startAt: Int) {
+        val d = when (src) {
+            1 -> back
+            2 -> songMix
+            else -> voiceSong
+        }
+        if (d == null) {
+            status(
+                when (src) {
+                    1 -> "Сначала выберите минусовку"
+                    2 -> "Сначала нажмите «Собрать песню»"
+                    else -> "Сначала спойте под минусовку"
+                }
+            )
             return
         }
         if (singing) {
@@ -832,9 +920,29 @@ class MainActivity : Activity() {
             return
         }
         stopPlay()
+        plSource = src
+        plData = d
+        plStereo = src != 3
+        plPos = startAt.coerceIn(0, maxOf(0, plFrames() - 1))
+        plUpdateUi()
+        if (autoplay) plPlay()
+    }
+
+    private fun plPlay() {
+        val d = plData ?: return
+        if (singing) {
+            status("Сначала закончите пение")
+            return
+        }
+        if (plPlaying) return
+        val total = plFrames()
+        var start = plPos
+        if (start >= total - sr / 10) start = 0
+        stopPlay()
         val my = playId
+        val ch = if (plStereo) 2 else 1
         try {
-            val mask = if (stereo) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
+            val mask = if (plStereo) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
             val min = AudioTrack.getMinBufferSize(sr, mask, AudioFormat.ENCODING_PCM_16BIT)
             val t = AudioTrack.Builder()
                 .setAudioAttributes(
@@ -854,10 +962,17 @@ class MainActivity : Activity() {
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
             track = t
+            plStart = start
+            plPos = start
+            plWriterDone = false
+            plPlaying = true
             t.play()
             status("▶ Воспроизведение…")
+            plUpdateUi()
+            ui.removeCallbacks(plTick)
+            ui.postDelayed(plTick, 200)
             Thread {
-                var pos = 0
+                var pos = start * ch
                 try {
                     while (pos < d.size && playId == my) {
                         val n = minOf(8192, d.size - pos)
@@ -865,13 +980,89 @@ class MainActivity : Activity() {
                         if (w < 0) break
                         pos += w
                     }
-                    if (playId == my) t.stop()
                 } catch (e: Throwable) {
+                }
+                if (playId == my) {
+                    plDoneAt = System.currentTimeMillis()
+                    plWriterDone = true
                 }
             }.start()
         } catch (e: Exception) {
+            plPlaying = false
             status("Ошибка воспроизведения: ${e.message}")
         }
+    }
+
+    private fun plToggle() {
+        if (plPlaying) {
+            stopPlay()
+            return
+        }
+        if (plData == null) {
+            val src = if (songMix != null) 2 else if (back != null) 1 else if (voiceSong != null) 3 else 0
+            if (src == 0) {
+                status("Сначала выберите минусовку")
+                return
+            }
+            plLoad(src, true, 0)
+            return
+        }
+        plPlay()
+    }
+
+    private fun plSeekTo(frame: Int) {
+        val total = plFrames()
+        if (total == 0) return
+        val f = frame.coerceIn(0, total - 1)
+        val was = plPlaying
+        if (was) stopPlay()
+        plPos = f
+        plUpdateUi()
+        if (was) plPlay()
+    }
+
+    private fun playerCard(): LinearLayout {
+        val c = card()
+        c.addView(tv("Плеер", 20f, true))
+        val sel = when (plSource) {
+            1 -> 1
+            3 -> 2
+            else -> 0
+        }
+        c.addView(chips(listOf("Готовая песня", "Минусовка", "Мой голос"), sel) { i ->
+            plLoad(if (i == 0) 2 else if (i == 1) 1 else 3, false, 0)
+        }, lpm(m = 4))
+        plTimeTv = tv("${fmt(plCur())} / ${fmt(plFrames())}", 24f, true, th.accent).apply { gravity = Gravity.CENTER }
+        c.addView(plTimeTv, lpm(m = 4))
+        plSeek = SeekBar(this).apply {
+            max = maxOf(1, plFrames())
+            progress = plCur()
+            progressTintList = ColorStateList.valueOf(th.accent)
+            thumbTintList = ColorStateList.valueOf(th.accent)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) {
+                    if (u) plTimeTv?.text = "${fmt(p)} / ${fmt(plFrames())}"
+                }
+
+                override fun onStartTrackingTouch(s: SeekBar?) {
+                    plDragging = true
+                }
+
+                override fun onStopTrackingTouch(s: SeekBar?) {
+                    plDragging = false
+                    plSeekTo(s?.progress ?: 0)
+                }
+            })
+        }
+        c.addView(plSeek, lpm(m = 4))
+        val row = LinearLayout(this)
+        row.addView(btn("⏪ 10 с", false, 14f) { plSeekTo(plCur() - sr * 10) }, lpm(0, m = 4, weight = 1f))
+        plBtn = btn(if (plPlaying) "⏸ Пауза" else "▶ Играть", true, 16f) { plToggle() }
+        row.addView(plBtn, lpm(0, m = 4, weight = 1.4f))
+        row.addView(btn("10 с ⏩", false, 14f) { plSeekTo(plCur() + sr * 10) }, lpm(0, m = 4, weight = 1f))
+        c.addView(row)
+        c.addView(tv("Перетащите ползунок в любое место песни: музыка продолжится оттуда.", 13f, false, cDim), lpm(m = 4))
+        return c
     }
 
     private fun pickBacking() {
@@ -940,6 +1131,8 @@ class MainActivity : Activity() {
                     mp3File = null
                     mp3Ver = -1
                     songPosFrames = 0
+                    autoLag = -1
+                    plReset()
                     busy = false
                     status("Минусовка загружена. Теперь можно петь!")
                     if (tab == 3) showTab(3)
@@ -1028,6 +1221,10 @@ class MainActivity : Activity() {
         val voice = ShortArray(backF + sr * 2)
         Thread {
             var rn = 0
+            val lags = ArrayList<Double>()
+            var lastTs = 0L
+            val t1 = AudioTimestamp()
+            val t2 = AudioTimestamp()
             val writer = Thread {
                 var pos = 0
                 try {
@@ -1053,6 +1250,16 @@ class MainActivity : Activity() {
                     val c = minOf(n, voice.size - rn)
                     System.arraycopy(buf, 0, voice, rn, c)
                     rn += c
+                    val nowMs = System.currentTimeMillis()
+                    if (rn > sr / 2 && nowMs - lastTs > 300) {
+                        lastTs = nowMs
+                        try {
+                            if (trk.getTimestamp(t1) && rec.getTimestamp(t2, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS) {
+                                lags.add(t2.framePosition - t1.framePosition + (t1.nanoTime - t2.nanoTime) * sr / 1_000_000_000.0)
+                            }
+                        } catch (e: Throwable) {
+                        }
+                    }
                     var pk = 0
                     for (k in 0 until n) {
                         val a = kotlin.math.abs(buf[k].toInt())
@@ -1071,14 +1278,22 @@ class MainActivity : Activity() {
             try { trk.flush() } catch (e: Exception) { }
             try { writer.join(1500) } catch (e: Exception) { }
             trk.release()
+            var lag = -1
+            if (lags.size >= 2) {
+                lags.sort()
+                val med = lags[lags.size / 2]
+                if (med >= -0.05 * sr && med <= 0.8 * sr) lag = maxOf(0, med.toInt())
+            }
             val got = voice.copyOf(rn)
-            runOnUiThread { onSingEnd(got) }
+            runOnUiThread { onSingEnd(got, lag) }
         }.start()
     }
 
-    private fun onSingEnd(v: ShortArray) {
+    private fun onSingEnd(v: ShortArray, lag: Int) {
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         voiceSong = if (v.size > sr) v else null
+        autoLag = lag
+        plReset()
         vocalProc = null
         vocalProcKey = ""
         songMix = null
@@ -1118,9 +1333,11 @@ class MainActivity : Activity() {
         val dic = atDiction / 100f
         val gv = volVoice / 100f
         val gb = volBack / 100f
-        val off = (syncMs.toLong() * sr / 1000).toInt()
+        val autoMs = if (autoLag >= 0) autoLag * 1000L / sr else 130L
+        val off = ((autoMs + syncMs) * sr / 1000).toInt()
         val pk = "$key|$scale|$st|$sp|$rv|$ch|$dic"
         val cached = if (pk == vocalProcKey) vocalProc else null
+        val keep = if (plSource == 2) plCur() else 0
         runBg("Обрабатываю голос и собираю песню…", {
             val vp = cached ?: SongDsp.vocal(v, key, scale, st, sp, rv, ch, dic)
             Pair(vp, SongDsp.mix(b, vp, off, gv, gb))
@@ -1129,8 +1346,8 @@ class MainActivity : Activity() {
             vocalProcKey = pk
             songMix = r.second
             songVer++
-            status("Песня собрана! Слушайте, сохраняйте и отправляйте")
-            playStream(r.second, true)
+            status("Песня собрана (тайминг ${autoMs + syncMs} мс). Слушайте, сохраняйте и отправляйте")
+            plLoad(2, true, keep)
         }
     }
 
