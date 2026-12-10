@@ -41,8 +41,8 @@ object Themes {
 
     val FONTS: List<String> = listOf(
         "Pacifico", "Lobster", "Comfortaa", "Марк Скрипт", "Caveat",
-        "Russo One", "Oswald", "Playfair Display", "Bad Script", "Neucha",
-        "Philosopher", "Руслан Дисплей", "Underdog", "Jura", "Press Start 2P",
+        "Russo One", "Oswald", "Playfair Display", "Bad Script", "Pangolin",
+        "Philosopher", "Rubik Mono One", "Underdog", "Jura", "Press Start 2P",
         "Seymour One", "Yeseva One", "Marmelad", "Fira Sans Condensed", "Amatic SC"
     )
 }
