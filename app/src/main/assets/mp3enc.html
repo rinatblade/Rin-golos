@@ -1,0 +1,65 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<script src="lame.min.js"></script>
+</head>
+<body>
+<script>
+function b64ToBytes(s) {
+  var bin = atob(s), n = bin.length, u = new Uint8Array(n);
+  for (var i = 0; i < n; i++) u[i] = bin.charCodeAt(i);
+  return u;
+}
+function partsToB64(parts, total) {
+  var u = new Uint8Array(total), o = 0;
+  for (var i = 0; i < parts.length; i++) {
+    var p = parts[i];
+    u.set(new Uint8Array(p.buffer, p.byteOffset, p.length), o);
+    o += p.length;
+  }
+  var s = '', CH = 0x8000;
+  for (var j = 0; j < total; j += CH) {
+    s += String.fromCharCode.apply(null, u.subarray(j, Math.min(j + CH, total)));
+  }
+  return btoa(s);
+}
+function startEncode(ch, rate, kbps, totalFrames) {
+  try {
+    if (typeof lamejs === 'undefined') { Android.fail('Кодек MP3 не загрузился'); return; }
+    var enc = new lamejs.Mp3Encoder(ch, rate, kbps);
+    var done = 0, lastPct = -1;
+    while (true) {
+      var s = Android.next();
+      if (!s) break;
+      var u8 = b64ToBytes(s);
+      var i16 = new Int16Array(u8.buffer, 0, u8.length >> 1);
+      var n = i16.length >> 1;
+      var L = i16.subarray(0, n), R = i16.subarray(n, 2 * n);
+      var parts = [], total = 0;
+      for (var p = 0; p < n; p += 1152) {
+        var e = Math.min(p + 1152, n);
+        var b = enc.encodeBuffer(L.subarray(p, e), R.subarray(p, e));
+        if (b && b.length > 0) {
+          if (!b.buffer) b = new Int8Array(b);
+          parts.push(b); total += b.length;
+        }
+      }
+      if (total > 0) Android.chunk(partsToB64(parts, total));
+      done += n;
+      var pct = Math.floor(100 * done / totalFrames);
+      if (pct !== lastPct) { lastPct = pct; Android.progress(pct); }
+    }
+    var f = enc.flush();
+    if (f && f.length > 0) {
+      if (!f.buffer) f = new Int8Array(f);
+      Android.chunk(partsToB64([f], f.length));
+    }
+    Android.done();
+  } catch (err) {
+    Android.fail(String(err));
+  }
+}
+</script>
+</body>
+</html>

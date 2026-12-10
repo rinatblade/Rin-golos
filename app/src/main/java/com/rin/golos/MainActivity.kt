@@ -29,6 +29,14 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
+import android.content.ContentValues
+import android.media.MediaScannerConnection
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import android.view.WindowManager
 import androidx.core.content.FileProvider
 import java.io.File
 
@@ -80,6 +88,39 @@ class MainActivity : Activity() {
     private var voiceCat = -1
     private var selPreset = -1
 
+    // песня под минусовку
+    private var back: ShortArray? = null
+    private var backName = ""
+    private var backFrames = 0
+    private var keyInfo = ""
+    private var voiceSong: ShortArray? = null
+    private var vocalProc: FloatArray? = null
+    private var vocalProcKey = ""
+    private var songMix: ShortArray? = null
+    private var songVer = 0
+    private var mp3Ver = -1
+    private var mp3File: File? = null
+    @Volatile private var singing = false
+    @Volatile private var songPosFrames = 0
+    @Volatile private var playId = 0
+    private var busy = false
+    private var atDiction = 60
+    private var syncMs = 130
+    private var volVoice = 100
+    private var volBack = 65
+    private var songTimeTv: TextView? = null
+    private var songLevel: ProgressBar? = null
+    private var singBtn: TextView? = null
+    private var songInfoTv: TextView? = null
+    private var voiceInfoTv: TextView? = null
+
+    private val tickSong = object : Runnable {
+        override fun run() {
+            songTimeTv?.text = "${fmt(songPosFrames)} / ${fmt(backFrames)}"
+            if (singing) ui.postDelayed(this, 200)
+        }
+    }
+
     private val notes = listOf("До", "До#", "Ре", "Ре#", "Ми", "Фа", "Фа#", "Соль", "Соль#", "Ля", "Ля#", "Си")
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -92,6 +133,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         recording = false
+        singing = false
         stopPlay()
         super.onDestroy()
     }
@@ -225,11 +267,11 @@ class MainActivity : Activity() {
             setBackgroundColor(0x88000000.toInt())
         }
         navItems.clear()
-        val labels = listOf("🎙 Запись", "🎼 Автотюн", "🎭 Голоса", "🎨 Вид")
+        val labels = listOf("🎙\nЗапись", "🎼\nАвтотюн", "🎭\nГолоса", "🎤\nПесня", "🎨\nВид")
         labels.forEachIndexed { i, s ->
-            val t = tv(s, 13f, true).apply {
+            val t = tv(s, 12f, true).apply {
                 gravity = Gravity.CENTER
-                setPadding(0, dp(14), 0, dp(14))
+                setPadding(0, dp(8), 0, dp(8))
                 setOnClickListener { showTab(i) }
             }
             navItems.add(t)
@@ -249,6 +291,11 @@ class MainActivity : Activity() {
         timerTv = null
         levelBar = null
         infoTv = null
+        songTimeTv = null
+        songLevel = null
+        singBtn = null
+        songInfoTv = null
+        voiceInfoTv = null
         content?.removeAllViews()
         val sv = ScrollView(this).apply {
             isFillViewport = true
@@ -257,6 +304,7 @@ class MainActivity : Activity() {
                     0 -> tabRecord()
                     1 -> tabTune()
                     2 -> tabVoices()
+                    3 -> tabSong()
                     else -> tabLook()
                 }
             )
@@ -320,10 +368,11 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 1 && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-            startRecording()
-        } else {
-            status("Нужен доступ к микрофону, чтобы записать голос")
+        val ok = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+        when (requestCode) {
+            1 -> if (ok) startRecording() else status("Нужен доступ к микрофону, чтобы записать голос")
+            2 -> if (ok) startSinging() else status("Нужен доступ к микрофону, чтобы записать пение")
+            3 -> if (ok) saveMp3() else status("Нужен доступ к памяти, чтобы сохранить файл")
         }
     }
 
@@ -435,6 +484,7 @@ class MainActivity : Activity() {
     }
 
     private fun stopPlay() {
+        playId++
         try {
             track?.stop()
         } catch (e: Exception) {
@@ -620,6 +670,556 @@ class MainActivity : Activity() {
         }
         col.addView(c2, lpm())
         return col
+    }
+
+    // ------------------------------------------------------------ вкладка «Песня»
+
+    private fun backInfoText(): String =
+        if (back == null) "Минусовка не выбрана" else "Минусовка: $backName · ${fmt(backFrames)}\n$keyInfo"
+
+    private fun voiceInfoText(): String {
+        val v = voiceSong
+        return if (v == null) "Голос ещё не записан" else "Голос записан: ${fmt(v.size)}"
+    }
+
+    private fun seekRange(label: String, lo: Int, hi: Int, init: Int, unit: String, onCh: (Int) -> Unit): LinearLayout {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val t = tv("$label: $init$unit", 14f)
+        val sb = SeekBar(this).apply {
+            max = hi - lo
+            progress = init - lo
+            progressTintList = ColorStateList.valueOf(th.accent)
+            thumbTintList = ColorStateList.valueOf(th.accent)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) {
+                    t.text = "$label: ${p + lo}$unit"
+                    onCh(p + lo)
+                }
+
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+        }
+        box.addView(t)
+        box.addView(sb)
+        return box
+    }
+
+    private fun tabSong(): View {
+        val col = column()
+
+        val c1 = card()
+        c1.addView(tv("1. Минусовка", 20f, true))
+        c1.addView(tv("Загрузите песню без слов (mp3, m4a, wav, ogg…). Тональность определится сама.", 14f, false, cDim), lpm(m = 4))
+        c1.addView(btn("📂 Выбрать минусовку", true, 16f) { pickBacking() }, lpm(m = 6))
+        songInfoTv = tv(backInfoText(), 14f, false, cDim)
+        c1.addView(songInfoTv, lpm(m = 4))
+        val r1 = LinearLayout(this)
+        r1.addView(btn("▶ Слушать минусовку", false) {
+            val b = back
+            if (b == null) status("Сначала выберите минусовку") else playStream(b, true)
+        }, lpm(0, m = 4, weight = 1f))
+        r1.addView(btn("⏹ Стоп", false) { stopAll() }, lpm(0, m = 4, weight = 1f))
+        c1.addView(r1)
+        col.addView(c1, lpm())
+
+        val c2 = card()
+        c2.addView(tv("2. Пение под минусовку", 20f, true))
+        c2.addView(
+            tv("Наденьте наушники, иначе музыка попадёт в микрофон. Нажмите кнопку: заиграет минусовка, а ваш голос запишется.", 14f, false, cDim),
+            lpm(m = 4)
+        )
+        songTimeTv = tv("${fmt(songPosFrames)} / ${fmt(backFrames)}", 34f, true, th.accent).apply { gravity = Gravity.CENTER }
+        c2.addView(songTimeTv, lpm(m = 8))
+        songLevel = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            progressTintList = ColorStateList.valueOf(th.accent)
+        }
+        c2.addView(songLevel, lpm(m = 4))
+        singBtn = btn(if (singing) "⏹ Закончить пение" else "🎤 Петь под минусовку", true, 17f) { toggleSing() }
+        c2.addView(singBtn, lpm(m = 6))
+        voiceInfoTv = tv(voiceInfoText(), 14f, false, cDim)
+        c2.addView(voiceInfoTv, lpm(m = 4))
+        c2.addView(btn("▶ Послушать только свой голос", false) {
+            val v = voiceSong
+            if (v == null) status("Сначала спойте под минусовку") else playStream(v, false)
+        }, lpm(m = 4))
+        col.addView(c2, lpm())
+
+        val c3 = card()
+        c3.addView(tv("3. Настройка и сборка", 20f, true))
+        c3.addView(tv("Тональность и лад (по минусовке выбраны автоматически, можно поменять)", 14f, true, th.accent), lpm(m = 4))
+        c3.addView(chips(notes, atKey) { atKey = it })
+        c3.addView(chips(Dsp.SCALE_NAMES, atScale) { atScale = it })
+        c3.addView(seek("Сила коррекции нот", atStrength) { atStrength = it }, lpm(m = 4))
+        c3.addView(seek("Скорость коррекции", atSpeed) { atSpeed = it }, lpm(m = 4))
+        c3.addView(seek("Чёткость дикции", atDiction) { atDiction = it }, lpm(m = 4))
+        c3.addView(seek("Реверберация (зал)", atReverb) { atReverb = it }, lpm(m = 4))
+        c3.addView(seek("Хор / двойник голоса", atChorus) { atChorus = it }, lpm(m = 4))
+        c3.addView(seek("Громкость голоса", volVoice) { volVoice = it }, lpm(m = 4))
+        c3.addView(seek("Громкость минусовки", volBack) { volBack = it }, lpm(m = 4))
+        c3.addView(seekRange("Тайминг голоса", -200, 600, syncMs, " мс") { syncMs = it }, lpm(m = 4))
+        c3.addView(
+            tv("Если голос в песне опережает музыку или отстаёт — сдвиньте тайминг и соберите песню заново: это быстро, голос повторно не обрабатывается.", 13f, false, cDim),
+            lpm(m = 4)
+        )
+        c3.addView(btn("✨ Собрать песню", true, 17f) { buildSong() }, lpm(m = 6))
+        val r3 = LinearLayout(this)
+        r3.addView(btn("▶ Слушать песню", false) {
+            val m = songMix
+            if (m == null) status("Сначала нажмите «Собрать песню»") else playStream(m, true)
+        }, lpm(0, m = 4, weight = 1f))
+        r3.addView(btn("⏹ Стоп", false) { stopAll() }, lpm(0, m = 4, weight = 1f))
+        c3.addView(r3)
+        col.addView(c3, lpm())
+
+        val c4 = card()
+        c4.addView(tv("4. Готовая песня в MP3", 20f, true))
+        c4.addView(btn("💾 Сохранить MP3 в «Музыку»", true, 15f) { saveMp3() }, lpm(m = 6))
+        c4.addView(tv("Отправить:", 14f, true, th.accent), lpm(m = 4))
+        val s1 = LinearLayout(this)
+        s1.addView(btn("WhatsApp", true, 14f) { shareSong("com.whatsapp") }, lpm(0, m = 4, weight = 1f))
+        s1.addView(btn("Telegram", true, 14f) { shareSong("org.telegram.messenger") }, lpm(0, m = 4, weight = 1f))
+        val s2 = LinearLayout(this)
+        s2.addView(btn("Instagram", true, 14f) { shareSong("com.instagram.android") }, lpm(0, m = 4, weight = 1f))
+        s2.addView(btn("Другие…", false, 14f) { shareSong(null) }, lpm(0, m = 4, weight = 1f))
+        c4.addView(s1)
+        c4.addView(s2)
+        col.addView(c4, lpm())
+        return col
+    }
+
+    private fun updateSongUi() {
+        singBtn?.text = if (singing) "⏹ Закончить пение" else "🎤 Петь под минусовку"
+        songTimeTv?.text = "${fmt(songPosFrames)} / ${fmt(backFrames)}"
+        voiceInfoTv?.text = voiceInfoText()
+        songInfoTv?.text = backInfoText()
+    }
+
+    private fun stopAll() {
+        singing = false
+        stopPlay()
+    }
+
+    private fun <T> runBg(msg: String, work: () -> T, done: (T) -> Unit) {
+        status(msg)
+        busy = true
+        Thread {
+            try {
+                val r = work()
+                runOnUiThread {
+                    busy = false
+                    done(r)
+                }
+            } catch (e: Throwable) {
+                runOnUiThread {
+                    busy = false
+                    status("Ошибка: ${e.message ?: e.javaClass.simpleName}")
+                }
+            }
+        }.start()
+    }
+
+    /** Воспроизведение потоком — подходит для длинных песен. */
+    private fun playStream(d: ShortArray, stereo: Boolean) {
+        if (d.isEmpty()) {
+            status("Нет звука для воспроизведения")
+            return
+        }
+        if (singing) {
+            status("Сначала закончите пение")
+            return
+        }
+        stopPlay()
+        val my = playId
+        try {
+            val mask = if (stereo) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
+            val min = AudioTrack.getMinBufferSize(sr, mask, AudioFormat.ENCODING_PCM_16BIT)
+            val t = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sr)
+                        .setChannelMask(mask)
+                        .build()
+                )
+                .setBufferSizeInBytes(maxOf(min, 32768))
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+            track = t
+            t.play()
+            status("▶ Воспроизведение…")
+            Thread {
+                var pos = 0
+                try {
+                    while (pos < d.size && playId == my) {
+                        val n = minOf(8192, d.size - pos)
+                        val w = t.write(d, pos, n)
+                        if (w < 0) break
+                        pos += w
+                    }
+                    if (playId == my) t.stop()
+                } catch (e: Throwable) {
+                }
+            }.start()
+        } catch (e: Exception) {
+            status("Ошибка воспроизведения: ${e.message}")
+        }
+    }
+
+    private fun pickBacking() {
+        if (singing) {
+            status("Сначала закончите пение")
+            return
+        }
+        val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "audio/*"
+        }
+        try {
+            startActivityForResult(i, 10)
+        } catch (e: Exception) {
+            status("Не найден менеджер файлов")
+        }
+    }
+
+    @Suppress("OVERRIDE_DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 10 && resultCode == RESULT_OK) {
+            val u = data?.data ?: return
+            loadBacking(u)
+        }
+    }
+
+    private fun queryName(uri: Uri): String {
+        var n = ""
+        try {
+            contentResolver.query(uri, null, null, null, null)?.use { c ->
+                val i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (i >= 0 && c.moveToFirst()) n = c.getString(i) ?: ""
+            }
+        } catch (e: Exception) {
+        }
+        if (n.isEmpty()) n = uri.lastPathSegment ?: "минусовка"
+        return n.substringBeforeLast('.')
+    }
+
+    private fun loadBacking(uri: Uri) {
+        if (busy) {
+            status("Подождите, идёт обработка…")
+            return
+        }
+        stopAll()
+        busy = true
+        val name = queryName(uri)
+        status("Загружаю минусовку…")
+        Thread {
+            try {
+                val d = AudioDecode.decode(this, uri, 8 * 60) { p -> runOnUiThread { status("Загружаю минусовку… $p%") } }
+                runOnUiThread { status("Определяю тональность…") }
+                val k = SongDsp.detectKey(d.pcm)
+                runOnUiThread {
+                    back = d.pcm
+                    backFrames = d.frames
+                    backName = name
+                    atKey = k[0]
+                    atScale = if (k[1] == 1) 2 else 1
+                    keyInfo = "Тональность: ${notes[k[0]]} ${if (k[1] == 1) "минор" else "мажор"} (определена автоматически)"
+                    voiceSong = null
+                    vocalProc = null
+                    vocalProcKey = ""
+                    songMix = null
+                    mp3File = null
+                    mp3Ver = -1
+                    songPosFrames = 0
+                    busy = false
+                    status("Минусовка загружена. Теперь можно петь!")
+                    if (tab == 3) showTab(3)
+                }
+            } catch (e: Throwable) {
+                runOnUiThread {
+                    busy = false
+                    status("Не удалось загрузить файл: ${e.message ?: e.javaClass.simpleName}")
+                }
+            }
+        }.start()
+    }
+
+    private fun toggleSing() {
+        if (singing) {
+            singing = false
+            return
+        }
+        if (back == null) {
+            status("Сначала выберите минусовку")
+            return
+        }
+        if (busy) {
+            status("Подождите, идёт обработка…")
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2)
+            return
+        }
+        startSinging()
+    }
+
+    private fun startSinging() {
+        val b = back ?: return
+        val minRec = AudioRecord.getMinBufferSize(sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val rec = try {
+            AudioRecord(
+                MediaRecorder.AudioSource.MIC, sr, AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT, maxOf(minRec, 16384)
+            )
+        } catch (e: Exception) {
+            status("Не удалось открыть микрофон")
+            return
+        }
+        if (rec.state != AudioRecord.STATE_INITIALIZED) {
+            rec.release()
+            status("Микрофон недоступен")
+            return
+        }
+        val minTrk = AudioTrack.getMinBufferSize(sr, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT)
+        val trk = try {
+            val tb = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sr)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                        .build()
+                )
+                .setBufferSizeInBytes(maxOf(minTrk, 8192))
+                .setTransferMode(AudioTrack.MODE_STREAM)
+            if (Build.VERSION.SDK_INT >= 26) tb.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            tb.build()
+        } catch (e: Exception) {
+            rec.release()
+            status("Не удалось запустить воспроизведение")
+            return
+        }
+        stopPlay()
+        singing = true
+        songPosFrames = 0
+        voiceSong = null
+        updateSongUi()
+        status("Поём! Музыка играет, голос записывается…")
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        ui.post(tickSong)
+        val total = b.size
+        val backF = b.size / 2
+        val voice = ShortArray(backF + sr * 2)
+        Thread {
+            var rn = 0
+            val writer = Thread {
+                var pos = 0
+                try {
+                    while (singing && pos < total) {
+                        val n = minOf(4096, total - pos)
+                        val w = trk.write(b, pos, n)
+                        if (w < 0) break
+                        pos += w
+                        songPosFrames = pos / 2
+                    }
+                } catch (e: Throwable) {
+                }
+            }
+            try {
+                rec.startRecording()
+                trk.play()
+                writer.start()
+                val buf = ShortArray(2048)
+                while (singing) {
+                    val n = rec.read(buf, 0, buf.size)
+                    if (n < 0) break
+                    if (n == 0) continue
+                    val c = minOf(n, voice.size - rn)
+                    System.arraycopy(buf, 0, voice, rn, c)
+                    rn += c
+                    var pk = 0
+                    for (k in 0 until n) {
+                        val a = kotlin.math.abs(buf[k].toInt())
+                        if (a > pk) pk = a
+                    }
+                    val lvl = minOf(100, pk * 140 / 32768)
+                    runOnUiThread { songLevel?.progress = lvl }
+                    if (rn >= backF + sr || rn >= voice.size) singing = false
+                }
+            } catch (e: Throwable) {
+            }
+            singing = false
+            try { rec.stop() } catch (e: Exception) { }
+            rec.release()
+            try { trk.pause() } catch (e: Exception) { }
+            try { trk.flush() } catch (e: Exception) { }
+            try { writer.join(1500) } catch (e: Exception) { }
+            trk.release()
+            val got = voice.copyOf(rn)
+            runOnUiThread { onSingEnd(got) }
+        }.start()
+    }
+
+    private fun onSingEnd(v: ShortArray) {
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        voiceSong = if (v.size > sr) v else null
+        vocalProc = null
+        vocalProcKey = ""
+        songMix = null
+        mp3File = null
+        mp3Ver = -1
+        songLevel?.progress = 0
+        updateSongUi()
+        status(if (voiceSong != null) "Пение записано: ${fmt(v.size)}. Нажмите «Собрать песню»" else "Запись слишком короткая, попробуйте ещё раз")
+    }
+
+    private fun buildSong() {
+        val b = back
+        val v = voiceSong
+        if (b == null) {
+            status("Сначала выберите минусовку")
+            return
+        }
+        if (v == null) {
+            status("Сначала спойте под минусовку")
+            return
+        }
+        if (singing) {
+            status("Сначала закончите пение")
+            return
+        }
+        if (busy) {
+            status("Подождите, идёт обработка…")
+            return
+        }
+        stopPlay()
+        val key = atKey
+        val scale = atScale
+        val st = atStrength / 100f
+        val sp = atSpeed / 100f
+        val rv = atReverb / 100f
+        val ch = atChorus / 100f
+        val dic = atDiction / 100f
+        val gv = volVoice / 100f
+        val gb = volBack / 100f
+        val off = (syncMs.toLong() * sr / 1000).toInt()
+        val pk = "$key|$scale|$st|$sp|$rv|$ch|$dic"
+        val cached = if (pk == vocalProcKey) vocalProc else null
+        runBg("Обрабатываю голос и собираю песню…", {
+            val vp = cached ?: SongDsp.vocal(v, key, scale, st, sp, rv, ch, dic)
+            Pair(vp, SongDsp.mix(b, vp, off, gv, gb))
+        }) { r ->
+            vocalProc = r.first
+            vocalProcKey = pk
+            songMix = r.second
+            songVer++
+            status("Песня собрана! Слушайте, сохраняйте и отправляйте")
+            playStream(r.second, true)
+        }
+    }
+
+    private fun songFileName(): String {
+        val base = backName.replace(Regex("[^\\p{L}\\p{N} ._-]"), "").trim().take(40)
+        return if (base.isEmpty()) "Rin-golos-song" else "Rin-golos - $base"
+    }
+
+    /** Готовит MP3 (кодирует, если песня изменилась) и отдаёт файл. */
+    private fun ensureMp3(done: (File) -> Unit) {
+        val mix = songMix
+        if (mix == null) {
+            status("Сначала нажмите «Собрать песню»")
+            return
+        }
+        val old = mp3File
+        if (old != null && mp3Ver == songVer && old.exists()) {
+            done(old)
+            return
+        }
+        if (busy) {
+            status("Подождите, идёт обработка…")
+            return
+        }
+        busy = true
+        stopPlay()
+        val dir = File(cacheDir, "share").apply { mkdirs() }
+        dir.listFiles()?.forEach { it.delete() }
+        val out = File(dir, songFileName() + ".mp3")
+        val ver = songVer
+        status("Кодирую MP3… 0%")
+        Mp3Enc.encode(this, mix, sr, 192, out, { p -> status("Кодирую MP3… $p%") }) { err ->
+            busy = false
+            if (err != null) {
+                status("Не удалось создать MP3: ${err.message ?: err.javaClass.simpleName}")
+            } else {
+                mp3File = out
+                mp3Ver = ver
+                status("MP3 готов: ${out.name}")
+                done(out)
+            }
+        }
+    }
+
+    private fun shareSong(pkg: String?) {
+        ensureMp3 { f -> send(f, "audio/mpeg", pkg) }
+    }
+
+    private fun saveMp3() {
+        if (Build.VERSION.SDK_INT < 29 &&
+            checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 3)
+            return
+        }
+        ensureMp3 { f ->
+            Thread {
+                try {
+                    val where = saveToMusic(f)
+                    runOnUiThread { status("Сохранено: $where") }
+                } catch (e: Throwable) {
+                    runOnUiThread { status("Не удалось сохранить: ${e.message ?: e.javaClass.simpleName}") }
+                }
+            }.start()
+        }
+    }
+
+    private fun saveToMusic(f: File): String {
+        if (Build.VERSION.SDK_INT >= 29) {
+            val cv = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, f.name)
+                put(MediaStore.MediaColumns.MIME_TYPE, "audio/mpeg")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "Music/Rin-golos")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, cv)
+                ?: throw Exception("нет доступа к хранилищу")
+            contentResolver.openOutputStream(uri)!!.use { o -> f.inputStream().use { it.copyTo(o) } }
+            val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+            contentResolver.update(uri, done, null, null)
+            return "Музыка/Rin-golos/${f.name}"
+        }
+        @Suppress("DEPRECATION")
+        val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), "Rin-golos")
+        dir.mkdirs()
+        val o = File(dir, f.name)
+        f.copyTo(o, true)
+        MediaScannerConnection.scanFile(this, arrayOf(o.path), arrayOf("audio/mpeg"), null)
+        return "Music/Rin-golos/${f.name}"
     }
 
     // ------------------------------------------------------------ шеринг

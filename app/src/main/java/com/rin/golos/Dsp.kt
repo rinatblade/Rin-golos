@@ -175,7 +175,7 @@ object Dsp {
     }
 
     /** Автотюн: подтягивает каждую ноту к ближайшей ноте выбранного лада. */
-    private fun autotune(x: FloatArray, root: Int, scaleIdx: Int, strength: Float, speed: Float): FloatArray {
+    internal fun autotune(x: FloatArray, root: Int, scaleIdx: Int, strength: Float, speed: Float): FloatArray {
         val f0 = detectPitch(x)
         if (f0.isEmpty()) return x
         val set = SCALES[scaleIdx.coerceIn(0, SCALES.size - 1)]
@@ -205,7 +205,7 @@ object Dsp {
 
     // ---------- Эффекты ----------
 
-    private fun biquad(x: FloatArray, hp: Boolean, freq: Float): FloatArray {
+    internal fun biquad(x: FloatArray, hp: Boolean, freq: Float): FloatArray {
         val w0 = 2.0 * PI * freq / SR
         val c = kotlin.math.cos(w0)
         val alpha = kotlin.math.sin(w0) / (2.0 * 0.707)
@@ -234,7 +234,7 @@ object Dsp {
         return y
     }
 
-    private fun compress(x: FloatArray, thr: Float, ratio: Float): FloatArray {
+    internal fun compress(x: FloatArray, thr: Float, ratio: Float): FloatArray {
         val att = exp(-1f / (0.005f * SR))
         val rel = exp(-1f / (0.12f * SR))
         var env = 0f
@@ -255,7 +255,7 @@ object Dsp {
         return out
     }
 
-    private fun chorusFx(x: FloatArray, amt: Float): FloatArray {
+    internal fun chorusFx(x: FloatArray, amt: Float): FloatArray {
         val out = FloatArray(x.size)
         for (n in x.indices) {
             val d1 = SR * 0.018f + SR * 0.004f * sin(TWO_PI * 0.6f * n / SR)
@@ -285,7 +285,7 @@ object Dsp {
         return out
     }
 
-    private fun reverbFx(x: FloatArray, mix: Float): FloatArray {
+    internal fun reverbFx(x: FloatArray, mix: Float): FloatArray {
         val combD = intArrayOf(1557, 1617, 1491, 1422)
         val bufs = Array(4) { FloatArray(combD[it]) }
         val idx = IntArray(4)
