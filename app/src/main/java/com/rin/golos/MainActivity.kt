@@ -100,6 +100,8 @@ class MainActivity : Activity() {
     private var songMix: ShortArray? = null
     private var songVer = 0
     private var mp3Ver = -1
+    private var mp3Kbps = 320
+    private var mp3KbpsDone = 0
     private var mp3File: File? = null
     @Volatile private var singing = false
     @Volatile private var songPosFrames = 0
@@ -815,6 +817,10 @@ class MainActivity : Activity() {
 
         val c4 = card()
         c4.addView(tv("4. Готовая песня в MP3", 20f, true))
+        c4.addView(tv("Качество звука", 14f, true, th.accent), lpm(m = 4))
+        val rates = listOf(128, 192, 256, 320)
+        c4.addView(chips(rates.map { "$it кбит/с" }, rates.indexOf(mp3Kbps).coerceAtLeast(0)) { mp3Kbps = rates[it] })
+        c4.addView(tv("320 кбит/с — максимальное качество MP3, файл около 2,4 МБ на минуту песни.", 13f, false, cDim), lpm(m = 4))
         c4.addView(btn("💾 Сохранить MP3 в «Музыку»", true, 15f) { saveMp3() }, lpm(m = 6))
         c4.addView(tv("Отправить:", 14f, true, th.accent), lpm(m = 4))
         val s1 = LinearLayout(this)
@@ -1364,7 +1370,7 @@ class MainActivity : Activity() {
             return
         }
         val old = mp3File
-        if (old != null && mp3Ver == songVer && old.exists()) {
+        if (old != null && mp3Ver == songVer && mp3KbpsDone == mp3Kbps && old.exists()) {
             done(old)
             return
         }
@@ -1378,14 +1384,16 @@ class MainActivity : Activity() {
         dir.listFiles()?.forEach { it.delete() }
         val out = File(dir, songFileName() + ".mp3")
         val ver = songVer
-        status("Кодирую MP3… 0%")
-        Mp3Enc.encode(this, mix, sr, 192, out, { p -> status("Кодирую MP3… $p%") }) { err ->
+        val kb = mp3Kbps
+        status("Кодирую MP3 $kb кбит/с… 0% (не сворачивайте приложение)")
+        Mp3Enc.encode(this, mix, sr, kb, out, { p -> status("Кодирую MP3 $kb кбит/с… $p% (не сворачивайте приложение)") }) { err ->
             busy = false
             if (err != null) {
                 status("Не удалось создать MP3: ${err.message ?: err.javaClass.simpleName}")
             } else {
                 mp3File = out
                 mp3Ver = ver
+                mp3KbpsDone = kb
                 status("MP3 готов: ${out.name}")
                 done(out)
             }

@@ -45,6 +45,8 @@ jobs:
             ls -R /tmp/lj | head -30
             curl -fsSL https://raw.githubusercontent.com/zhuker/lamejs/master/lame.min.js -o app/src/main/assets/lame.min.js || echo "::error::lame.min.js не получен"
           fi
+          sed -i 's/\.quality=3;\([A-Za-z_$]*\)\.bWriteVbrTag=!1/.quality=7;\1.bWriteVbrTag=!1/' app/src/main/assets/lame.min.js
+          grep -q 'quality=7;[A-Za-z_$]*\.bWriteVbrTag' app/src/main/assets/lame.min.js || echo "::warning::quality не заменено, кодек будет медленнее"
           ls -la app/src/main/assets
           node scripts/test_lame.js || { echo "::error::Самотест MP3-кодека не пройден"; exit 1; }
 

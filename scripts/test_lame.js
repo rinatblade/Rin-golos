@@ -19,7 +19,7 @@ for (let i = 0; i < n; i++) {
   L[i] = Math.round(12000 * Math.sin(2 * Math.PI * 440 * i / rate));
   R[i] = Math.round(12000 * Math.sin(2 * Math.PI * 660 * i / rate));
 }
-const enc = new lj.Mp3Encoder(2, rate, 192);
+const enc = new lj.Mp3Encoder(2, rate, 320);
 let total = 0;
 let first = null;
 for (let p = 0; p < n; p += 1152) {
@@ -34,7 +34,7 @@ const f = enc.flush();
 total += f.length;
 console.log('mp3 bytes:', total, 'first bytes:', first ? [first[0] & 255, first[1] & 255] : null);
 // 2 секунды при 192 кбит/с ~ 48000 байт
-if (total < 30000 || total > 70000 || !first || (first[0] & 255) !== 0xFF) {
+if (total < 70000 || total > 100000 || !first || (first[0] & 255) !== 0xFF) {
   console.error('Неожиданный результат кодирования');
   process.exit(1);
 }
